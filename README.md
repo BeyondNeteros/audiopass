@@ -20,6 +20,11 @@ Run `audiopass.exe`. A small window opens:
 - **Output**: **Default playback device** follows whatever Windows uses right now. Switch
   between headphones and speakers in Windows and audiopass moves with it. You can also
   pick one fixed device.
+- **Mode**:
+  - **Smooth** (default) keeps more spare audio so the card's uneven timing never runs
+    it dry. About 7 ms more delay (~47 ms here).
+  - **Lowest latency** runs as tight as it can (~40 ms here) and learns from any
+    dropouts. Use it if you want every millisecond and can live with an occasional blip.
 - **Start with Windows**.
 
 Choices are saved to `audiopass.ini` next to the exe.
@@ -54,16 +59,21 @@ late the output woke up. When a session ends it adds a summary line.
 
 ### It tunes itself
 
-audiopass learns two small buffers for each input-and-output pair and keeps them in
+audiopass learns two small buffers for each input-and-output pair and mode and keeps them in
 `audiopass-tuning.ini`:
 
 - **Safety margin**: spare input audio kept for the moment just before the card's next
-  packet arrives. It starts at 2 ms.
-- **Output extra**: audio queued in the output device beyond one period. It starts at
-  3 ms.
+  packet arrives.
+- **Output extra**: audio queued in the output device beyond one period.
 
-Each goes up 1 ms right after trouble and comes back down 0.5 ms after 10 minutes
-without any, to a floor of 1.5 ms and 1 ms. Latency settles at what your hardware
+| | Smooth | Lowest latency |
+|---|---|---|
+| Safety margin: start and floor | 8 ms | 2 ms, floor 1.5 ms |
+| Output extra: start and floor | 4 ms, floor 3 ms | 3 ms, floor 1 ms |
+| Raised after a dropout | 2 ms | 1 ms |
+
+Each comes back down 0.5 ms after 10 minutes without trouble, never below its floor.
+Each mode learns separately. Latency settles at what your hardware
 actually needs, and switching devices doesn't start the learning over. Delete the file
 to reset it.
 
@@ -94,6 +104,7 @@ Options (both programs; add `--save` in the console to make them the new default
 | `--taps 32` | shorter resampler: about 0.3 ms less delay, slightly softer top end (default 64) |
 | `--gain <dB>` | volume, e.g. `--gain -6` |
 | `--period default` | don't request the driver's minimum engine period |
+| `--mode <smooth or low>` | Smooth (default) or Lowest latency, as in the window |
 | `--quiet` | no status line (console) |
 
 ## How it keeps latency low

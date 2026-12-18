@@ -436,6 +436,7 @@ struct Options {
     bool quiet = false;
     double seconds = 0;  // 0: run until Ctrl+C
     bool hintShown = false;  // the "still running in the tray" notice was shown once
+    bool smooth = true;      // Smooth (more spare audio) or Lowest latency
 };
 
 struct Session {
@@ -450,7 +451,10 @@ struct Session {
     std::atomic<double> capGapMs{0};          // longest gap between card packets (reset each second)
     std::atomic<double> outLateMs{0};         // latest output wake-up beyond one period (reset each second)
     std::atomic<double> skippedMs{0};         // backlog skipped after the card caught up
+    std::atomic<uint64_t> capFrames{0};       // frames the card delivered (to compare with real time)
+    std::atomic<int> capLost{0};              // packets the driver flagged as having lost data
     std::atomic<UINT32> outFill{0};           // frames kept queued in the output device (period + extra)
+    double raiseFrames = 48;                  // margin added after a dropout (mode-dependent)
     HRESULT failHr = S_OK;
     double startTime = 0;    // underruns during the first second (device warm-up) are ignored
 };
@@ -463,9 +467,19 @@ static void atomicMax(std::atomic<double>& a, double v) {
 // What audiopass learned about one input -> output pair, kept in audiopass-tuning.ini:
 // the input safety margin and the extra audio queued in the output, both in ms.
 struct Tuning { double marginMs = 2.0, extraMs = 3.0; };
-static const double kMinMarginMs = 1.5, kMinExtraMs = 1.0, kMaxExtraMs = 10.0;
+static const double kMaxExtraMs = 10.0;
+
+// The two modes. Smooth keeps more spare audio so the card's irregular timing never
+// empties the buffer (about 7 ms more latency); Lowest latency runs as tight as it can.
+struct Profile {
+    const char* name;
+    double startMargin, minMargin, startExtra, minExtra, raiseMs;
+};
+static const Profile kSmooth = {"smooth", 8.0, 8.0, 4.0, 3.0, 2.0};
+static const Profile kLowLatency = {"low", 2.0, 1.5, 3.0, 1.0, 1.0};
+static const Profile& profileFor(bool smooth) { return smooth ? kSmooth : kLowLatency; }
 static const double kDecaySec = 600;  // lower a setting by 0.5 ms after 10 minutes without trouble
-static Tuning loadTuning(const std::string& key);
+static Tuning loadTuning(const std::string& key, const Profile& p);
 static void saveTuning(const std::string& key, const Tuning& t);
 
 static std::atomic<bool> g_quit{false}, g_paused{false}, g_devicesChanged{false};
@@ -569,6 +583,8 @@ static DWORD WINAPI captureThread(LPVOID p) {
                 if (hr == AUDCLNT_S_BUFFER_EMPTY) break;
                 if (FAILED(hr)) { fail(S, hr); goto done; }
                 tmp.resize((size_t)frames * f.ch);
+                if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) S->capLost++;
+                S->capFrames += frames;
                 if (flags & AUDCLNT_BUFFERFLAGS_SILENT) std::fill(tmp.begin(), tmp.end(), 0.f);
                 else toFloat(data, tmp.data(), tmp.size(), f);
                 if (S->ring.write(tmp.data(), frames) < frames) S->overflows++;
@@ -737,7 +753,7 @@ static DWORD WINAPI renderThread(LPVOID p) {
                         // Right after a skip it's the skip's fault, not the margin's.
                         double capAge = now - S->lastCaptureTime.load();
                         if (autoBuf && capAge < 3.0 * S->cap.periodFrames / inRate + 0.005 && now - lastSkip > 1.0)
-                            S->targetFrames = std::min(margin + 0.001 * inRate, 0.030 * inRate);
+                            S->targetFrames = std::min(margin + S->raiseFrames, 0.030 * inRate);
                     }
                     lastDropEvent = now;
                 }
@@ -808,11 +824,13 @@ static Next runSession(IMMDeviceEnumerator* en, const Options& opt) {
 
     const double inRate = S->cap.fmt.rate, outRate = S->ren.fmt.rate;
     const bool autoBuf = opt.marginMs < 0;
-    // Start from what this device pair needed last time (new pairs: 2 ms margin, 3 ms extra).
-    const std::string tuneKey = u8(inName) + "|" + u8(outName);
-    Tuning tune = loadTuning(tuneKey);
+    // Start from what this device pair needed last time in this mode (new pairs: the mode's defaults).
+    const Profile& prof = profileFor(opt.smooth);
+    const std::string tuneKey = u8(inName) + "|" + u8(outName) + "|" + prof.name;
+    Tuning tune = loadTuning(tuneKey, prof);
     double marginMs = autoBuf ? tune.marginMs : opt.marginMs;
     S->targetFrames = marginMs * inRate / 1000.0;
+    S->raiseFrames = prof.raiseMs * inRate / 1000.0;
     S->ring.init((size_t)inRate, S->cap.fmt.ch);  // 1 s of headroom
     S->stopEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     auto setExtra = [&](double ms) {
@@ -825,8 +843,8 @@ static Next runSession(IMMDeviceEnumerator* en, const Options& opt) {
            S->cap.periodMs(), S->cap.lowLatency ? ", low-latency" : "");
     printf("Output: %s  [%d Hz, %d ch, %.2f ms period%s]\n", u8(outName).c_str(), S->ren.fmt.rate, S->ren.fmt.ch,
            S->ren.periodMs(), S->ren.lowLatency ? ", low-latency" : "");
-    printf("Safety margin %.1f ms%s, output extra %.1f ms (learned per device pair).\n", marginMs,
-           autoBuf ? " (auto)" : " (fixed)", tune.extraMs);
+    printf("Mode: %s. Safety margin %.1f ms%s, output extra %.1f ms (learned per device pair).\n",
+           opt.smooth ? "Smooth" : "Lowest latency", marginMs, autoBuf ? " (auto)" : " (fixed)", tune.extraMs);
     printf("Latency = capture %.1f + buffer (adapts to the card's timing) + filter %.1f + output %.1f ms\n",
            S->cap.periodMs(), filterMs, 1000.0 * S->outFill / outRate);
     printf("Press Ctrl+C to stop.\n");
@@ -875,6 +893,9 @@ static Next runSession(IMMDeviceEnumerator* en, const Options& opt) {
         tune.extraMs = extraMs;
         saveTuning(tuneKey, tune);
     };
+    uint64_t frames1sAgo = 0, frames2sAgo = 0;
+    double time1sAgo = start, time2sAgo = start;
+    int loggedLost = 0;
     HANDLE waitOn[3] = {g_quitEvent, S->stopEv, g_restartEvent};
     while (!g_quit && !S->failed) {
         DWORD w = WaitForMultipleObjects(3, waitOn, FALSE, 1000);
@@ -891,19 +912,32 @@ static Next runSession(IMMDeviceEnumerator* en, const Options& opt) {
             worstLate = std::max(worstLate, lateNow);
         }
 
+        // How much audio the card delivered over the last ~2 s, against the time that passed:
+        // short means it dropped samples (which no timing margin can cover).
+        uint64_t framesNow = S->capFrames.load();
+        double deliveredMs = msOf((double)(framesNow - frames2sAgo)), elapsedMs = (now - time2sAgo) * 1000.0;
+        frames2sAgo = frames1sAgo;
+        time2sAgo = time1sAgo;
+        frames1sAgo = framesNow;
+        time1sAgo = now;
+        int lostNow = S->capLost.load();
+
         int drops = S->underruns.load();
         if (drops != loggedDrops) {
-            logf("Dropout: the card's longest gap was %.0f ms (normally %.0f), output woke up to %.1f ms late; safety margin %.1f ms",
-                 gapWin, S->cap.periodMs(), lateWin, msOf(S->targetFrames.load()));
+            logf("Dropout: the card's longest gap was %.0f ms (normally %.0f) and it delivered %.0f ms of audio in %.0f ms%s; "
+                 "output woke up to %.1f ms late; safety margin %.1f ms",
+                 gapWin, S->cap.periodMs(), deliveredMs, elapsedMs,
+                 lostNow != loggedLost ? ", flagging lost data" : "", lateWin, msOf(S->targetFrames.load()));
             loggedDrops = drops;
         }
+        loggedLost = lostNow;
         double marginNow = S->targetFrames.load();
         if (marginNow != lastMargin) {  // raised after a dropout
             lastMargin = marginNow;
             lastInChange = now;
             remember();
-        } else if (autoBuf && now - lastInChange >= kDecaySec && msOf(marginNow) > kMinMarginMs) {
-            double ms = std::max(kMinMarginMs, msOf(marginNow) - 0.5);
+        } else if (autoBuf && now - lastInChange >= kDecaySec && msOf(marginNow) > prof.minMargin) {
+            double ms = std::max(prof.minMargin, msOf(marginNow) - 0.5);
             S->targetFrames = ms * inRate / 1000.0;
             lastMargin = S->targetFrames.load();
             lastInChange = now;
@@ -919,8 +953,8 @@ static Next runSession(IMMDeviceEnumerator* en, const Options& opt) {
             lastOutChange = now;
             remember();
             logf("Output ran dry: output woke up to %.1f ms late; output buffer raised to %.1f ms extra", lateWin, extraMs);
-        } else if (now - lastOutChange >= kDecaySec && extraMs > kMinExtraMs) {
-            extraMs = std::max(kMinExtraMs, extraMs - 0.5);
+        } else if (now - lastOutChange >= kDecaySec && extraMs > prof.minExtra) {
+            extraMs = std::max(prof.minExtra, extraMs - 0.5);
             setExtra(extraMs);
             lastOutChange = now;
             remember();
@@ -947,9 +981,10 @@ static Next runSession(IMMDeviceEnumerator* en, const Options& opt) {
         if (opt.seconds > 0 && now - start >= opt.seconds) { g_quit = true; break; }
     }
     if (nowSec() - start >= 10)
-        logf("Session summary: %.1f min, %d dropouts, %d output gaps; worst card gap %.0f ms, worst output wake-up %.1f ms late; "
-             "margin %.1f ms, output extra %.1f ms, latency ~%.0f ms",
-             (nowSec() - start) / 60.0, S->underruns.load(), S->outGlitches.load(), worstGap, worstLate,
+        logf("Session summary (%s): %.1f min, %d dropouts, %d output gaps, %d card lost-data flags; worst card gap %.0f ms, "
+             "worst output wake-up %.1f ms late; margin %.1f ms, output extra %.1f ms, latency ~%.0f ms",
+             opt.smooth ? "Smooth" : "Lowest latency", (nowSec() - start) / 60.0, S->underruns.load(), S->outGlitches.load(),
+             S->capLost.load(), worstGap, worstLate,
              msOf(S->targetFrames.load()), extraMs, S->cap.periodMs() + S->levelMs.load() + filterMs + 1000.0 * S->outFill.load() / outRate);
     SetEvent(S->stopEv);
     WaitForMultipleObjects(2, th, TRUE, 5000);
@@ -1062,15 +1097,17 @@ static std::vector<std::string> readLines(const std::wstring& path) {
     return out;
 }
 
-static Tuning loadTuning(const std::string& key) {
+static Tuning loadTuning(const std::string& key, const Profile& p) {
     Tuning t;
+    t.marginMs = p.startMargin;
+    t.extraMs = p.startExtra;
     for (auto& l : readLines(tuningPath())) {
         size_t eq = l.rfind('=');
         if (eq != std::string::npos && l.compare(0, eq, key) == 0 && eq == key.size())
             sscanf(l.c_str() + eq + 1, "%lf %lf", &t.marginMs, &t.extraMs);
     }
-    t.marginMs = std::clamp(t.marginMs, kMinMarginMs, 30.0);
-    t.extraMs = std::clamp(t.extraMs, kMinExtraMs, kMaxExtraMs);
+    t.marginMs = std::clamp(t.marginMs, p.minMargin, 30.0);
+    t.extraMs = std::clamp(t.extraMs, p.minExtra, kMaxExtraMs);
     return t;
 }
 
@@ -1104,6 +1141,7 @@ static bool loadConfig(Options& o) {
         else if (k == "taps") o.taps = atoi(v.c_str()) <= 32 ? 32 : 64;
         else if (k == "gain_db") o.gainDb = atof(v.c_str());
         else if (k == "hint_shown") o.hintShown = v == "1";
+        else if (k == "mode") o.smooth = v != "low";
     }
     fclose(f);
     return true;
@@ -1115,6 +1153,7 @@ static void saveConfig(const Options& o) {
     fprintf(f, "input=%s\noutput=%s\n", u8(o.in).c_str(), u8(o.out).c_str());
     if (o.marginMs < 0) fprintf(f, "margin_ms=auto\n"); else fprintf(f, "margin_ms=%g\n", o.marginMs);
     fprintf(f, "period=%s\ntaps=%d\ngain_db=%g\n", o.minPeriod ? "min" : "default", o.taps, o.gainDb);
+    fprintf(f, "mode=%s\n", o.smooth ? "smooth" : "low");
     if (o.hintShown) fprintf(f, "hint_shown=1\n");
     fclose(f);
     printf("Saved to %s\n\n", u8(configPath()).c_str());
@@ -1186,6 +1225,8 @@ static void usage() {
         "  --period <min|default>    min = smallest engine period the driver allows (default)\n"
         "  --taps <32|64>            resampler length: 64 = best quality, 32 = 0.3 ms less delay\n"
         "  --gain <dB>               volume adjustment, e.g. --gain -6\n"
+        "  --mode <smooth|low>       smooth = extra spare audio, avoids dropouts (default);\n"
+        "                            low = lowest latency, runs tighter\n"
         "  --quiet                   no status line\n"
         "  --save                    save these options as the new defaults\n");
 }
@@ -1267,7 +1308,7 @@ static bool writeIcoFile(const std::wstring& path) {
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
 #endif
 static const UINT WM_TRAY = WM_APP + 1, WM_SHOWUI = WM_APP + 2;
-enum { IDC_IN = 101, IDC_OUT, IDC_STARTUP, ID_OPEN = 1, ID_PAUSE, ID_EXIT };
+enum { IDC_IN = 101, IDC_OUT, IDC_STARTUP, IDC_MODE, ID_OPEN = 1, ID_PAUSE, ID_EXIT };
 static const wchar_t* kWndClass = L"audiopass-window";
 static const DWORD kStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 static const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -1277,7 +1318,7 @@ static const BYTE kStateRgb[4][3] = {{0x2E, 0x9E, 0x5B}, {0xD8, 0x9B, 0x1A}, {0x
 
 static IMMDeviceEnumerator* g_uiEn = nullptr;
 static HANDLE g_engine = nullptr;
-static HWND g_wnd, g_cbIn, g_cbOut, g_chk;
+static HWND g_wnd, g_cbIn, g_cbOut, g_cbMode, g_chk;
 static HICON g_trayIcons[4], g_statusIcons[4];
 static NOTIFYICONDATAW g_nid;
 static bool g_iconAdded = false, g_dark = false;
@@ -1285,7 +1326,7 @@ static UINT g_wmTaskbarCreated = 0;
 static int g_dpi = 96;
 static HFONT g_font, g_fontBold;
 static HBRUSH g_bg, g_listBg;
-static RECT g_rcStatus, g_rcInLabel, g_rcOutLabel, g_rcChkLabel;
+static RECT g_rcStatus, g_rcInLabel, g_rcOutLabel, g_rcModeLabel, g_rcChkLabel;
 static std::vector<DevInfo> g_inList, g_outList;
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
@@ -1410,7 +1451,7 @@ static void applyTheme() {
     g_listBg = CreateSolidBrush(RGB(43, 43, 43));
     BOOL d = g_dark;
     DwmSetWindowAttribute(g_wnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d, sizeof d);
-    for (HWND cb : {g_cbIn, g_cbOut}) {
+    for (HWND cb : {g_cbIn, g_cbOut, g_cbMode}) {
         SetWindowTheme(cb, g_dark ? L"DarkMode_CFD" : nullptr, nullptr);
         COMBOBOXINFO ci = {};
         ci.cbSize = sizeof ci;
@@ -1431,7 +1472,7 @@ static void makeFonts() {
     lf.lfWeight = FW_SEMIBOLD;
     lf.lfHeight = lf.lfHeight * 8 / 7;
     g_fontBold = CreateFontIndirectW(&lf);
-    for (HWND c : {g_cbIn, g_cbOut, g_chk}) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, FALSE);
+    for (HWND c : {g_cbIn, g_cbOut, g_cbMode, g_chk}) SendMessageW(c, WM_SETFONT, (WPARAM)g_font, FALSE);
     for (int i = 0; i < 4; i++) {
         if (g_statusIcons[i]) DestroyIcon(g_statusIcons[i]);
         g_statusIcons[i] = makeIcon(S(16), i);
@@ -1454,6 +1495,10 @@ static void layout(const RECT* suggested) {
     g_rcOutLabel = {m, y, w - m, y + S(18)};
     y += S(22);
     MoveWindow(g_cbOut, m, y, w - 2 * m, S(300), FALSE);
+    y += ch + S(14);
+    g_rcModeLabel = {m, y, w - m, y + S(18)};
+    y += S(22);
+    MoveWindow(g_cbMode, m, y, w - 2 * m, S(120), FALSE);
     y += ch + S(18);
     int box = S(20);
     MoveWindow(g_chk, m, y, box, box, FALSE);
@@ -1568,6 +1613,7 @@ static void refreshTray() {
 
 static void showUi() {
     populateDevices();
+    SendMessageW(g_cbMode, CB_SETCURSEL, currentOptions().smooth ? 0 : 1, 0);
     SendMessageW(g_chk, BM_SETCHECK, startupEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
     InvalidateRect(g_wnd, nullptr, FALSE);
     ShowWindow(g_wnd, IsIconic(g_wnd) ? SW_RESTORE : SW_SHOW);
@@ -1650,6 +1696,7 @@ static void paint() {
     SetTextColor(dc, subColor());
     DrawTextW(dc, L"Input", -1, &g_rcInLabel, DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX);
     DrawTextW(dc, L"Output", -1, &g_rcOutLabel, DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX);
+    DrawTextW(dc, L"Mode", -1, &g_rcModeLabel, DT_SINGLELINE | DT_BOTTOM | DT_NOPREFIX);
     SetTextColor(dc, textColor());
     DrawTextW(dc, L"Start with Windows", -1, &g_rcChkLabel, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
     SelectObject(dc, old);
@@ -1685,6 +1732,19 @@ static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
             }
         } else if ((id == IDC_IN || id == IDC_OUT) && code == CBN_DROPDOWN) {
             populateDevices();
+        } else if (code == CBN_SELENDOK && id == IDC_MODE) {
+            bool smooth = SendMessageW(g_cbMode, CB_GETCURSEL, 0, 0) == 0;
+            Options copy;
+            AcquireSRWLockExclusive(&g_lock);
+            bool changed = g_opt.smooth != smooth;
+            g_opt.smooth = smooth;
+            copy = g_opt;
+            ReleaseSRWLockExclusive(&g_lock);
+            if (changed) {
+                saveConfig(copy);
+                logf("Mode set to %s", smooth ? "Smooth" : "Lowest latency");
+                SetEvent(g_restartEvent);
+            }
         } else if (code == CBN_SELENDOK && (id == IDC_IN || id == IDC_OUT)) {
             // Act only on a real choice, and only if it names a different device than the
             // current setting resolves to (the setting may be a short or partial name).
@@ -1827,6 +1887,9 @@ static int guiMain(const Options& o, bool background) {
     DWORD comboStyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST;
     g_cbIn = CreateWindowExW(0, L"COMBOBOX", nullptr, comboStyle, 0, 0, 10, 300, g_wnd, (HMENU)(INT_PTR)IDC_IN, hi, nullptr);
     g_cbOut = CreateWindowExW(0, L"COMBOBOX", nullptr, comboStyle, 0, 0, 10, 300, g_wnd, (HMENU)(INT_PTR)IDC_OUT, hi, nullptr);
+    g_cbMode = CreateWindowExW(0, L"COMBOBOX", nullptr, comboStyle, 0, 0, 10, 120, g_wnd, (HMENU)(INT_PTR)IDC_MODE, hi, nullptr);
+    SendMessageW(g_cbMode, CB_ADDSTRING, 0, (LPARAM)L"Smooth: avoids dropouts (a few ms more delay)");
+    SendMessageW(g_cbMode, CB_ADDSTRING, 0, (LPARAM)L"Lowest latency: tighter timing, may drop out");
     g_chk = CreateWindowExW(0, L"BUTTON", nullptr, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 0, 0, 10, 10, g_wnd,
                             (HMENU)(INT_PTR)IDC_STARTUP, hi, nullptr);
     makeFonts();
@@ -1884,6 +1947,7 @@ int main() {
         else if (a == L"--taps") o.taps = _wtoi(next().c_str()) <= 32 ? 32 : 64;
         else if (a == L"--gain") o.gainDb = _wtof(next().c_str());
         else if (a == L"--quiet") o.quiet = true;
+        else if (a == L"--mode") o.smooth = next() != L"low";
         else if (a == L"--seconds") o.seconds = _wtof(next().c_str());
         else if (a == L"--background") background = true;  // started at sign-in: tray only
         else if (a == L"--write-icon") iconOut = next();     // build step: writes audiopass.ico
