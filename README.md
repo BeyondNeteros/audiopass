@@ -6,9 +6,14 @@ the capture card, or you'll hear the audio twice.
 
 ## Download
 
-Get `audiopass.exe` from the [latest release](../../releases/latest). It's a single file
-with nothing to install: put it in its own folder (it saves its settings and log next to
-itself) and run it. Windows 10 or 11.
+Get the `.zip` from the [latest release](../../releases/latest) and extract it to its own
+folder (audiopass saves its settings and log next to itself), then run `audiopass.exe`.
+There's nothing to install. Windows 10 or 11.
+
+Browsers sometimes delete a downloaded `.exe` they haven't seen often, which is why the zip
+is there. The first time you run it, Windows may show "Windows protected your PC". That
+means the program is new and not signed, not that anything harmful was found: click
+**More info**, then **Run anyway**.
 
 ## Use
 
