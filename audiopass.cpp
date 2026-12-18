@@ -616,8 +616,8 @@ static DWORD WINAPI renderThread(LPVOID p) {
         std::vector<float> xfade(fadeLen * ci), last(ci, 0.f), rampFrom(ci, 0.f);
         bool priming = true, fadingIn = false, first = true;
         size_t rampLeft = 0, fadeInPos = 0;
-        double integ = 0, corr = 0, avgLvl = 0, headEma = 0, curMin = 0, prevMin = 0, blockStart = 0;
-        double lastWake = 0, lastDropEvent = -10, skippedFrames = 0;
+        double integ = 0, corr = 0, avgLvl = 0, headEma = 0, curMin = 0, prevMin = 0, blockStart = 0, windowStart = 0;
+        double lastWake = 0, lastDropEvent = -10, lastSkip = -10, skippedFrames = 0;
 
         // mid[from, to): continue the fade from rampFrom down to silence.
         auto ramp = [&](size_t from, size_t to) {
@@ -676,13 +676,16 @@ static DWORD WINAPI renderThread(LPVOID p) {
                 rampLeft = 0;
                 fadingIn = true;
                 fadeInPos = 0;
-                avgLvl = lvl; headEma = curMin = prevMin = head; blockStart = now;
+                avgLvl = lvl; headEma = curMin = prevMin = head; blockStart = windowStart = now;
             }
             curMin = std::min(curMin, head);
             if (now - blockStart >= blockLen) { prevMin = curMin; curMin = head; blockStart = now; }
             double winMin = std::min(prevMin, curMin);
             size_t xf = 0;
-            if (winMin > margin + highMargin) {
+            // Skip only once the low point has been watched for a while: right after a refill or a
+            // skip the window holds just a few readings, often taken after a burst, and skipping
+            // down to the margin from there would eat the cushion for the card's next gap.
+            if (winMin > margin + highMargin && now - windowStart >= 2.5 * blockLen) {
                 // Backlog: the card caught up after a stall. Jump back to low latency, crossfading
                 // 2 ms of the old position into the new one instead of cutting.
                 xf = rs.process(S->ring, xfade.data(), std::min<size_t>(fadeLen, n), baseStep);
@@ -693,6 +696,7 @@ static DWORD WINAPI renderThread(LPVOID p) {
                 lvl = rs.buffered(S->ring);
                 head = lvl - n * baseStep;
                 avgLvl = lvl; headEma = winMin = curMin = prevMin = head;
+                blockStart = windowStart = lastSkip = now;
                 S->drops++;
             }
             // Nudge the playback rate (PI controller, at most +-0.5 %) to hold the headroom.
@@ -730,8 +734,9 @@ static DWORD WINAPI renderThread(LPVOID p) {
                     if (now - lastDropEvent > 1.0) {
                         S->underruns++;
                         // Input still flowing => the buffer was too tight (not just the source pausing).
+                        // Right after a skip it's the skip's fault, not the margin's.
                         double capAge = now - S->lastCaptureTime.load();
-                        if (autoBuf && capAge < 3.0 * S->cap.periodFrames / inRate + 0.005)
+                        if (autoBuf && capAge < 3.0 * S->cap.periodFrames / inRate + 0.005 && now - lastSkip > 1.0)
                             S->targetFrames = std::min(margin + 0.001 * inRate, 0.030 * inRate);
                     }
                     lastDropEvent = now;
@@ -925,8 +930,8 @@ static Next runSession(IMMDeviceEnumerator* en, const Options& opt) {
         int skips = S->drops.load();
         if (skips != loggedSkips) {
             loggedSkips = skips;
-            logf("The card sent a burst after a %.0f ms gap: skipped the backlog to stay at low latency (%.0f ms skipped this session)",
-                 gapWin, S->skippedMs.load());
+            logf("Buffer stayed well above the margin: skipped back to low latency (%.0f ms skipped this session)",
+                 S->skippedMs.load());
         }
 
         double latency = S->cap.periodMs() + S->levelMs.load() + filterMs + 1000.0 * S->outFill.load() / outRate;
