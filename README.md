@@ -48,8 +48,28 @@ place.
 
 ### Log
 
-`audiopass.log` next to the exe records starts, device changes, reconnects and each
-dropout.
+`audiopass.log` next to the exe records starts, device changes and reconnects. For each
+dropout it records what caused it: the card's longest gap between packets, and how
+late the output woke up. When a session ends it adds a summary line.
+
+### It tunes itself
+
+audiopass learns two small buffers for each input-and-output pair and keeps them in
+`audiopass-tuning.ini`:
+
+- **Safety margin**: spare input audio kept for the moment just before the card's next
+  packet arrives. It starts at 2 ms.
+- **Output extra**: audio queued in the output device beyond one period. It starts at
+  3 ms.
+
+Each goes up 1 ms right after trouble and comes back down 0.5 ms after 10 minutes
+without any, to a floor of 1.5 ms and 1 ms. Latency settles at what your hardware
+actually needs, and switching devices doesn't start the learning over. Delete the file
+to reset it.
+
+If audio does break up, it fades out and back in over 2 ms instead of clicking. When
+the card delivers a burst of queued audio, audiopass skips back to live with a 2 ms
+crossfade.
 
 ## Console version
 
@@ -70,7 +90,7 @@ Options (both programs; add `--save` in the console to make them the new default
 | option | meaning |
 |---|---|
 | `--in <n or name>` / `--out <n or name or default>` | device by number from `--list`, part of its name, or `default` |
-| `--margin <ms or auto>` | spare audio kept at the worst moment. Auto starts at 2 ms and adds 1 ms after each dropout |
+| `--margin <ms or auto>` | spare audio kept at the worst moment. Auto (default) learns it per device pair |
 | `--taps 32` | shorter resampler: about 0.3 ms less delay, slightly softer top end (default 64) |
 | `--gain <dB>` | volume, e.g. `--gain -6` |
 | `--period default` | don't request the driver's minimum engine period |
@@ -78,19 +98,23 @@ Options (both programs; add `--save` in the console to make them the new default
 
 ## How it keeps latency low
 
-- WASAPI, event-driven (no polling). Both audio threads run at "Pro Audio" priority.
+- WASAPI, event-driven (no polling). Both audio threads run at "Pro Audio"
+  priority, at its highest level.
 - Asks for the smallest engine period the driver allows. Your current devices
   all report a 10 ms minimum, so 10 ms is what you get.
-- Only one output period (+3 ms) is queued in the output device, not Windows'
-  full ~22 ms buffer.
+- Only one output period plus a learned 1–3 ms is queued in the output device, not
+  Windows' full ~22 ms buffer.
 - The capture card and the output have separate clocks. The program doesn't
   drop or repeat samples to make up the difference. It adjusts the playback rate
   very slightly (64-tap windowed-sinc resampler, usually under 100 ppm). It
   steers the *lowest* buffer level toward the safety margin, so uneven packet
   delivery from the card doesn't cause dropouts.
 
-Measured here: about 35 ms estimated end to end (capture 10 + buffer ~12 + filter
-0.7 + output 13). CPU use is about 0.3 % of one core and RAM about 12 MB.
+Measured here: 35–47 ms estimated end to end (capture 10 + buffer 12–22 + filter 0.7 +
+output 11–13). Most of the range comes from the capture card. Some sessions it delivers
+a 10 ms packet every 10 ms. Others it delivers two at once every 20 ms, and then the
+buffer has to hold about 10 ms more. CPU use is about 0.3 % of one core and RAM about
+12 MB.
 
 ## Build
 

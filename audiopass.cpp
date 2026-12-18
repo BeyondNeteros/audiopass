@@ -225,6 +225,13 @@ struct Resampler {
     // Input frames waiting to be played (beyond what the filter needs to look ahead).
     double buffered(const Ring& r) const { return (double)r.avail() + ((double)frames - pos) - half; }
 
+    // Drops `k` input frames: first from what the filter has already pulled in, then from the ring.
+    void skip(Ring& r, size_t k) {
+        double inBuf = (double)frames - pos - half;
+        size_t fromBuf = inBuf > 0 ? std::min(k, (size_t)inBuf) : 0;
+        pos += (double)fromBuf;
+        r.skip(k - fromBuf);
+    }
     void compact() {
         size_t keep = (size_t)pos - (half - 1);
         if (!keep) return;
@@ -439,10 +446,27 @@ struct Session {
     std::atomic<bool> failed{false};
     std::atomic<double> targetFrames{0}, levelMs{0}, headMs{0}, ppm{0}, lastCaptureTime{0};
     std::atomic<int> underruns{0}, overflows{0}, drops{0};
+    std::atomic<int> outGlitches{0};          // output engine found nothing to play
+    std::atomic<double> capGapMs{0};          // longest gap between card packets (reset each second)
+    std::atomic<double> outLateMs{0};         // latest output wake-up beyond one period (reset each second)
+    std::atomic<double> skippedMs{0};         // backlog skipped after the card caught up
+    std::atomic<UINT32> outFill{0};           // frames kept queued in the output device (period + extra)
     HRESULT failHr = S_OK;
-    UINT32 outFill = 0;      // frames kept queued in the output device (period + margin)
     double startTime = 0;    // underruns during the first second (device warm-up) are ignored
 };
+
+static void atomicMax(std::atomic<double>& a, double v) {
+    double c = a.load(std::memory_order_relaxed);
+    while (v > c && !a.compare_exchange_weak(c, v)) {}
+}
+
+// What audiopass learned about one input -> output pair, kept in audiopass-tuning.ini:
+// the input safety margin and the extra audio queued in the output, both in ms.
+struct Tuning { double marginMs = 2.0, extraMs = 3.0; };
+static const double kMinMarginMs = 1.5, kMinExtraMs = 1.0, kMaxExtraMs = 10.0;
+static const double kDecaySec = 600;  // lower a setting by 0.5 ms after 10 minutes without trouble
+static Tuning loadTuning(const std::string& key);
+static void saveTuning(const std::string& key, const Tuning& t);
 
 static std::atomic<bool> g_quit{false}, g_paused{false}, g_devicesChanged{false};
 static HANDLE g_quitEvent = nullptr;     // manual reset: stop everything
@@ -469,17 +493,21 @@ static Status g_status;
 static Options g_opt;  // what the engine opens the devices with (the tray menu changes it)
 static FILE* g_log = nullptr;
 
+static bool g_logToConsole = false;  // console version: print log lines instead of writing a file
+
 static void logf(const char* fmt, ...) {
-    if (!g_log) return;
+    if (!g_log && !g_logToConsole) return;
     SYSTEMTIME t;
     GetLocalTime(&t);
-    fprintf(g_log, "%04d-%02d-%02d %02d:%02d:%02d  ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    FILE* f = g_log ? g_log : stdout;
+    fprintf(f, g_log ? "%04d-%02d-%02d %02d:%02d:%02d  " : "\n%04d-%02d-%02d %02d:%02d:%02d  ", t.wYear, t.wMonth, t.wDay,
+            t.wHour, t.wMinute, t.wSecond);
     va_list ap;
     va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
+    vfprintf(f, fmt, ap);
     va_end(ap);
-    fputs("\r\n", g_log);
-    fflush(g_log);
+    fputs(g_log ? "\r\n" : "\n", f);
+    fflush(f);
 }
 
 // Engine thread only. Logs each new message once, not every 2 s retry.
@@ -520,6 +548,7 @@ static DWORD WINAPI captureThread(LPVOID p) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     DWORD task = 0;
     HANDLE mm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
+    if (mm) AvSetMmThreadPriority(mm, AVRT_PRIORITY_CRITICAL);
     IAudioCaptureClient* cc = nullptr;
     HRESULT hr = S->cap.client->GetService(kIID_IAudioCaptureClient, (void**)&cc);
     if (FAILED(hr)) { fail(S, hr); goto done; }
@@ -544,7 +573,9 @@ static DWORD WINAPI captureThread(LPVOID p) {
                 else toFloat(data, tmp.data(), tmp.size(), f);
                 if (S->ring.write(tmp.data(), frames) < frames) S->overflows++;
                 cc->ReleaseBuffer(frames);
-                S->lastCaptureTime = nowSec();
+                double t = nowSec(), prev = S->lastCaptureTime.load();
+                if (prev > 0) atomicMax(S->capGapMs, (t - prev) * 1000.0);
+                S->lastCaptureTime = t;
                 if (FAILED(hr = cc->GetNextPacketSize(&packet))) { fail(S, hr); goto done; }
             }
         }
@@ -561,6 +592,7 @@ static DWORD WINAPI renderThread(LPVOID p) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     DWORD task = 0;
     HANDLE mm = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
+    if (mm) AvSetMmThreadPriority(mm, AVRT_PRIORITY_CRITICAL);
     IAudioRenderClient* rc = nullptr;
     HRESULT hr = S->ren.client->GetService(kIID_IAudioRenderClient, (void**)&rc);
     if (FAILED(hr)) { fail(S, hr); goto done; }
@@ -568,28 +600,63 @@ static DWORD WINAPI renderThread(LPVOID p) {
         const int ci = S->cap.fmt.ch, co = S->ren.fmt.ch;
         const double inRate = S->cap.fmt.rate, outRate = S->ren.fmt.rate;
         const double baseStep = inRate / outRate;
+        const double periodSec = S->ren.periodFrames / outRate;
         const float gain = (float)std::pow(10.0, S->opt.gainDb / 20.0);
         const bool autoBuf = S->opt.marginMs < 0;
         // Cutoff relative to the input: leave the top ~2 kHz for the filter's transition band.
         const double fc = std::min(1.0, outRate / inRate) * (S->opt.taps >= 64 ? 0.47 : 0.45);
         const double highMargin = std::max(0.020 * inRate, 2.0 * S->cap.periodFrames);
         const double Kp = 0.5, Ki = 0.05, tau = 0.5, maxCorr = 0.005, blockLen = 0.25;
+        // Gaps, restarts and skips are faded over 2 ms so they never click.
+        const size_t fadeLen = std::max<size_t>(1, (size_t)(0.002 * outRate));
 
         Resampler rs;
         rs.init(S->opt.taps, ci, fc, S->ring.cap);
         std::vector<float> mid((size_t)S->ren.bufFrames * ci), outF((size_t)S->ren.bufFrames * co);
-        bool priming = true;
+        std::vector<float> xfade(fadeLen * ci), last(ci, 0.f), rampFrom(ci, 0.f);
+        bool priming = true, fadingIn = false, first = true;
+        size_t rampLeft = 0, fadeInPos = 0;
         double integ = 0, corr = 0, avgLvl = 0, headEma = 0, curMin = 0, prevMin = 0, blockStart = 0;
+        double lastWake = 0, lastDropEvent = -10, skippedFrames = 0;
+
+        // mid[from, to): continue the fade from rampFrom down to silence.
+        auto ramp = [&](size_t from, size_t to) {
+            for (size_t f = from; f < to; f++) {
+                float g = rampLeft ? (float)rampLeft / (float)fadeLen : 0.f;
+                if (rampLeft) rampLeft--;
+                for (int c = 0; c < ci; c++) mid[f * ci + c] = rampFrom[c] * g;
+            }
+        };
+        // Volume, channel layout and sample format for the output device.
+        auto emit = [&](BYTE* out, UINT32 n) {
+            for (UINT32 f = 0; f < n; f++) {
+                const float* src = &mid[(size_t)f * ci];
+                float* dst = &outF[(size_t)f * co];
+                for (int c = 0; c < co; c++) {
+                    float v = c < ci ? src[c] : (ci == 1 && c == 1 ? src[0] : 0.f);
+                    dst[c] = v * gain;
+                }
+            }
+            fromFloat(outF.data(), out, (size_t)n * co, S->ren.fmt);
+            for (int c = 0; c < ci; c++) last[c] = mid[(size_t)(n - 1) * ci + c];
+        };
 
         HANDLE hs[2] = {S->stopEv, S->ren.ev};
         for (;;) {
             DWORD w = WaitForMultipleObjects(2, hs, FALSE, 2000);
             if (w == WAIT_OBJECT_0) break;
+            const double now = nowSec();
+            if (lastWake > 0) atomicMax(S->outLateMs, (now - lastWake - periodSec) * 1000.0);
+            lastWake = now;
             UINT32 pad = 0;
             if (FAILED(hr = S->ren.client->GetCurrentPadding(&pad))) { fail(S, hr); break; }
-            // Keep only one engine period (+ margin) queued instead of the whole buffer.
-            if (pad >= S->outFill) continue;
-            UINT32 n = S->outFill - pad;
+            // Nothing left queued when we wake = the engine had nothing to play: an output-side gap.
+            if (!first && !priming && pad == 0) S->outGlitches++;
+            first = false;
+            // Keep only one engine period (+ a little extra) queued instead of the whole buffer.
+            const UINT32 fill = S->outFill.load();
+            if (pad >= fill) continue;
+            UINT32 n = fill - pad;
             BYTE* out = nullptr;
             if (FAILED(hr = rc->GetBuffer(n, &out))) { fail(S, hr); break; }
 
@@ -597,19 +664,32 @@ static DWORD WINAPI renderThread(LPVOID p) {
             // uneven bursts, so the controller steers the *lowest* headroom seen over the last
             // 0.25-0.5 s to the safety margin, not the average (which bursts make misleading).
             const double margin = S->targetFrames.load();
-            const double now = nowSec();
             double lvl = rs.buffered(S->ring);
             double head = lvl - n * baseStep;
             if (priming) {  // (re)start with one extra capture packet; the controller trims it
-                if (head < margin + S->cap.periodFrames) { rc->ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT); continue; }
+                if (head < margin + S->cap.periodFrames) {
+                    if (rampLeft) { ramp(0, n); emit(out, n); rc->ReleaseBuffer(n, 0); }
+                    else rc->ReleaseBuffer(n, AUDCLNT_BUFFERFLAGS_SILENT);
+                    continue;
+                }
                 priming = false;
+                rampLeft = 0;
+                fadingIn = true;
+                fadeInPos = 0;
                 avgLvl = lvl; headEma = curMin = prevMin = head; blockStart = now;
             }
             curMin = std::min(curMin, head);
             if (now - blockStart >= blockLen) { prevMin = curMin; curMin = head; blockStart = now; }
             double winMin = std::min(prevMin, curMin);
-            if (winMin > margin + highMargin) {  // backlog (e.g. after a stall): jump back
-                S->ring.skip((size_t)(winMin - margin));
+            size_t xf = 0;
+            if (winMin > margin + highMargin) {
+                // Backlog: the card caught up after a stall. Jump back to low latency, crossfading
+                // 2 ms of the old position into the new one instead of cutting.
+                xf = rs.process(S->ring, xfade.data(), std::min<size_t>(fadeLen, n), baseStep);
+                size_t k = (size_t)(winMin - margin);
+                rs.skip(S->ring, k);
+                skippedFrames += (double)k;
+                S->skippedMs = skippedFrames * 1000.0 / inRate;
                 lvl = rs.buffered(S->ring);
                 head = lvl - n * baseStep;
                 avgLvl = lvl; headEma = winMin = curMin = prevMin = head;
@@ -628,26 +708,36 @@ static DWORD WINAPI renderThread(LPVOID p) {
             corr = std::clamp(Kp * e + Ki * integ, -maxCorr, maxCorr);
 
             size_t got = rs.process(S->ring, mid.data(), n, baseStep * (1.0 + corr));
+            for (size_t f = 0; f < xf && f < got; f++) {  // after a skip: old position -> new
+                float t = (float)(f + 1) / (float)(xf + 1);
+                for (int c = 0; c < ci; c++) mid[f * ci + c] = xfade[f * ci + c] * (1.f - t) + mid[f * ci + c] * t;
+            }
+            for (size_t f = 0; f < got && fadingIn; f++) {  // after silence: fade back in
+                float g = (float)(++fadeInPos) / (float)fadeLen;
+                if (fadeInPos >= fadeLen) { fadingIn = false; g = 1.f; }
+                for (int c = 0; c < ci; c++) mid[f * ci + c] *= g;
+            }
             if (got < n) {
-                std::fill(mid.begin() + got * ci, mid.begin() + (size_t)n * ci, 0.f);
+                // Ran dry: fade from the last sample to silence instead of cutting, then wait
+                // for the input to refill (priming).
+                for (int c = 0; c < ci; c++) rampFrom[c] = got ? mid[(got - 1) * ci + c] : last[c];
+                rampLeft = fadeLen;
+                ramp(got, n);
+                fadingIn = false;
                 priming = true;
-                if (nowSec() - S->startTime >= 1.0) {  // ignore the capture device warming up
-                    S->underruns++;
-                    // Input still flowing => the buffer was too tight (not just the source pausing).
-                    double capAge = nowSec() - S->lastCaptureTime.load();
-                    if (autoBuf && capAge < 3.0 * S->cap.periodFrames / inRate + 0.005)
-                        S->targetFrames = std::min(margin + 0.001 * inRate, 0.030 * inRate);
+                if (now - S->startTime >= 1.0) {  // ignore the capture device warming up
+                    // Underruns in a row from one stall count as one dropout and raise the margin once.
+                    if (now - lastDropEvent > 1.0) {
+                        S->underruns++;
+                        // Input still flowing => the buffer was too tight (not just the source pausing).
+                        double capAge = now - S->lastCaptureTime.load();
+                        if (autoBuf && capAge < 3.0 * S->cap.periodFrames / inRate + 0.005)
+                            S->targetFrames = std::min(margin + 0.001 * inRate, 0.030 * inRate);
+                    }
+                    lastDropEvent = now;
                 }
             }
-            for (UINT32 f = 0; f < n; f++) {
-                const float* src = &mid[(size_t)f * ci];
-                float* dst = &outF[(size_t)f * co];
-                for (int c = 0; c < co; c++) {
-                    float v = c < ci ? src[c] : (ci == 1 && c == 1 ? src[0] : 0.f);
-                    dst[c] = v * gain;
-                }
-            }
-            fromFloat(outF.data(), out, (size_t)n * co, S->ren.fmt);
+            emit(out, n);
             rc->ReleaseBuffer(n, 0);
 
             S->levelMs = avgLvl / inRate * 1000.0;
@@ -711,21 +801,29 @@ static Next runSession(IMMDeviceEnumerator* en, const Options& opt) {
         return Next::Retry;
     }
 
-    const double inRate = S->cap.fmt.rate;
-    double marginMs = opt.marginMs >= 0 ? opt.marginMs : 2.0;
+    const double inRate = S->cap.fmt.rate, outRate = S->ren.fmt.rate;
+    const bool autoBuf = opt.marginMs < 0;
+    // Start from what this device pair needed last time (new pairs: 2 ms margin, 3 ms extra).
+    const std::string tuneKey = u8(inName) + "|" + u8(outName);
+    Tuning tune = loadTuning(tuneKey);
+    double marginMs = autoBuf ? tune.marginMs : opt.marginMs;
     S->targetFrames = marginMs * inRate / 1000.0;
     S->ring.init((size_t)inRate, S->cap.fmt.ch);  // 1 s of headroom
     S->stopEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    S->outFill = std::min<UINT32>(S->ren.bufFrames, S->ren.periodFrames + (UINT32)(0.003 * S->ren.fmt.rate));
+    auto setExtra = [&](double ms) {
+        S->outFill = std::min<UINT32>(S->ren.bufFrames, S->ren.periodFrames + (UINT32)(ms * outRate / 1000.0));
+    };
+    setExtra(tune.extraMs);
 
     double filterMs = 1000.0 * (opt.taps / 2) / inRate;
-    double outBufMs = 1000.0 * S->outFill / S->ren.fmt.rate;
     printf("Input : %s  [%d Hz, %d ch, %.2f ms period%s]\n", u8(inName).c_str(), S->cap.fmt.rate, S->cap.fmt.ch,
            S->cap.periodMs(), S->cap.lowLatency ? ", low-latency" : "");
     printf("Output: %s  [%d Hz, %d ch, %.2f ms period%s]\n", u8(outName).c_str(), S->ren.fmt.rate, S->ren.fmt.ch,
            S->ren.periodMs(), S->ren.lowLatency ? ", low-latency" : "");
-    printf("Safety margin %.1f ms%s. Latency = capture %.1f + buffer (adapts to the card's timing) + filter %.1f + output %.1f ms\n",
-           marginMs, opt.marginMs < 0 ? " (auto: +1 ms whenever it runs dry)" : "", S->cap.periodMs(), filterMs, outBufMs);
+    printf("Safety margin %.1f ms%s, output extra %.1f ms (learned per device pair).\n", marginMs,
+           autoBuf ? " (auto)" : " (fixed)", tune.extraMs);
+    printf("Latency = capture %.1f + buffer (adapts to the card's timing) + filter %.1f + output %.1f ms\n",
+           S->cap.periodMs(), filterMs, 1000.0 * S->outFill / outRate);
     printf("Press Ctrl+C to stop.\n");
 
     // Start the output on silence so it never begins with an underrun.
@@ -758,32 +856,96 @@ static Next runSession(IMMDeviceEnumerator* en, const Options& opt) {
         note(St::Running, L"Playing \"" + inName + L"\" -> \"" + outName + L"\"" + b);
     }
 
-    double start = nowSec();
-    int loggedDrops = 0;
+    // Once a second: publish the status, log trouble with what caused it, and tune the two
+    // buffers. Each goes up 1 ms right after trouble and back down 0.5 ms after 10 quiet
+    // minutes, so latency settles at what this device pair actually needs.
+    const double start = nowSec();
+    double lastInChange = start, lastOutChange = start, lastMargin = S->targetFrames.load();
+    double extraMs = tune.extraMs, prevGap = 0, prevLate = 0, worstGap = 0, worstLate = 0;
+    int loggedDrops = 0, loggedGlitches = 0, loggedSkips = 0;
     bool restart = false;
+    auto msOf = [&](double frames) { return frames * 1000.0 / inRate; };
+    auto remember = [&]() {
+        tune.marginMs = msOf(S->targetFrames.load());
+        tune.extraMs = extraMs;
+        saveTuning(tuneKey, tune);
+    };
     HANDLE waitOn[3] = {g_quitEvent, S->stopEv, g_restartEvent};
     while (!g_quit && !S->failed) {
         DWORD w = WaitForMultipleObjects(3, waitOn, FALSE, 1000);
         if (w == WAIT_OBJECT_0 + 2) { restart = true; break; }
         if (w != WAIT_TIMEOUT) break;
-        double latency = S->cap.periodMs() + S->levelMs.load() + filterMs + outBufMs;
+        const double now = nowSec();
+        // Worst timing over the last two seconds, so a dropout is logged next to its cause.
+        double gapNow = S->capGapMs.exchange(0), lateNow = S->outLateMs.exchange(0);
+        double gapWin = std::max(gapNow, prevGap), lateWin = std::max(lateNow, prevLate);
+        prevGap = gapNow;
+        prevLate = lateNow;
+        if (now - S->startTime > 2.0) {  // the first packets after starting are irregular
+            worstGap = std::max(worstGap, gapNow);
+            worstLate = std::max(worstLate, lateNow);
+        }
+
         int drops = S->underruns.load();
+        if (drops != loggedDrops) {
+            logf("Dropout: the card's longest gap was %.0f ms (normally %.0f), output woke up to %.1f ms late; safety margin %.1f ms",
+                 gapWin, S->cap.periodMs(), lateWin, msOf(S->targetFrames.load()));
+            loggedDrops = drops;
+        }
+        double marginNow = S->targetFrames.load();
+        if (marginNow != lastMargin) {  // raised after a dropout
+            lastMargin = marginNow;
+            lastInChange = now;
+            remember();
+        } else if (autoBuf && now - lastInChange >= kDecaySec && msOf(marginNow) > kMinMarginMs) {
+            double ms = std::max(kMinMarginMs, msOf(marginNow) - 0.5);
+            S->targetFrames = ms * inRate / 1000.0;
+            lastMargin = S->targetFrames.load();
+            lastInChange = now;
+            remember();
+            logf("10 minutes without dropouts: safety margin lowered to %.1f ms", ms);
+        }
+
+        int glitches = S->outGlitches.load();
+        if (glitches != loggedGlitches) {
+            loggedGlitches = glitches;
+            if (extraMs < kMaxExtraMs) extraMs = std::min(kMaxExtraMs, extraMs + 1.0);
+            setExtra(extraMs);
+            lastOutChange = now;
+            remember();
+            logf("Output ran dry: output woke up to %.1f ms late; output buffer raised to %.1f ms extra", lateWin, extraMs);
+        } else if (now - lastOutChange >= kDecaySec && extraMs > kMinExtraMs) {
+            extraMs = std::max(kMinExtraMs, extraMs - 0.5);
+            setExtra(extraMs);
+            lastOutChange = now;
+            remember();
+            logf("10 minutes without output trouble: output buffer lowered to %.1f ms extra", extraMs);
+        }
+
+        int skips = S->drops.load();
+        if (skips != loggedSkips) {
+            loggedSkips = skips;
+            logf("The card sent a burst after a %.0f ms gap: skipped the backlog to stay at low latency (%.0f ms skipped this session)",
+                 gapWin, S->skippedMs.load());
+        }
+
+        double latency = S->cap.periodMs() + S->levelMs.load() + filterMs + 1000.0 * S->outFill.load() / outRate;
         AcquireSRWLockExclusive(&g_lock);
         g_status.latencyMs = latency;
         g_status.dropouts = drops;
         ReleaseSRWLockExclusive(&g_lock);
-        if (drops != loggedDrops) {
-            logf("Dropout (%d this session), safety margin now %.0f ms", drops, S->targetFrames.load() * 1000.0 / inRate);
-            loggedDrops = drops;
-        }
         if (!opt.quiet) {
-            printf("\rLatency ~%4.1f ms | buffer %4.1f ms, worst-case headroom %4.1f (margin %.0f) | clock adj %+5.0f ppm | dropouts %d   ",
-                   latency, S->levelMs.load(), S->headMs.load(),
-                   S->targetFrames.load() * 1000.0 / inRate, S->ppm.load(), drops);
+            printf("\rLatency ~%4.1f ms | buffer %4.1f ms, worst headroom %4.1f (margin %.1f) | out extra %.1f | clock %+5.0f ppm | dropouts %d   ",
+                   latency, S->levelMs.load(), S->headMs.load(), msOf(S->targetFrames.load()), extraMs, S->ppm.load(), drops);
             fflush(stdout);
         }
-        if (opt.seconds > 0 && nowSec() - start >= opt.seconds) { g_quit = true; break; }
+        if (opt.seconds > 0 && now - start >= opt.seconds) { g_quit = true; break; }
     }
+    if (nowSec() - start >= 10)
+        logf("Session summary: %.1f min, %d dropouts, %d output gaps; worst card gap %.0f ms, worst output wake-up %.1f ms late; "
+             "margin %.1f ms, output extra %.1f ms, latency ~%.0f ms",
+             (nowSec() - start) / 60.0, S->underruns.load(), S->outGlitches.load(), worstGap, worstLate,
+             msOf(S->targetFrames.load()), extraMs, S->cap.periodMs() + S->levelMs.load() + filterMs + 1000.0 * S->outFill.load() / outRate);
     SetEvent(S->stopEv);
     WaitForMultipleObjects(2, th, TRUE, 5000);
     CloseHandle(th[0]);
@@ -876,6 +1038,49 @@ static std::wstring exeDir() {
     return s.substr(0, s.find_last_of(L"\\/") + 1);
 }
 static std::wstring configPath() { return exeDir() + L"audiopass.ini"; }
+
+// audiopass-tuning.ini: one line per device pair, "<input>|<output>=<margin ms> <output extra ms>".
+// Kept apart from audiopass.ini so that learning never rewrites your own settings.
+static std::wstring tuningPath() { return exeDir() + L"audiopass-tuning.ini"; }
+
+static std::vector<std::string> readLines(const std::wstring& path) {
+    std::vector<std::string> out;
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return out;
+    char line[2048];
+    while (fgets(line, sizeof line, f)) {
+        std::string l(line);
+        while (!l.empty() && (l.back() == '\n' || l.back() == '\r')) l.pop_back();
+        if (!l.empty()) out.push_back(l);
+    }
+    fclose(f);
+    return out;
+}
+
+static Tuning loadTuning(const std::string& key) {
+    Tuning t;
+    for (auto& l : readLines(tuningPath())) {
+        size_t eq = l.rfind('=');
+        if (eq != std::string::npos && l.compare(0, eq, key) == 0 && eq == key.size())
+            sscanf(l.c_str() + eq + 1, "%lf %lf", &t.marginMs, &t.extraMs);
+    }
+    t.marginMs = std::clamp(t.marginMs, kMinMarginMs, 30.0);
+    t.extraMs = std::clamp(t.extraMs, kMinExtraMs, kMaxExtraMs);
+    return t;
+}
+
+static void saveTuning(const std::string& key, const Tuning& t) {
+    std::vector<std::string> lines;
+    for (auto& l : readLines(tuningPath()))
+        if (l.compare(0, key.size() + 1, key + "=") != 0) lines.push_back(l);
+    char v[64];
+    snprintf(v, sizeof v, "=%.1f %.1f", t.marginMs, t.extraMs);
+    lines.push_back(key + v);
+    FILE* f = _wfopen(tuningPath().c_str(), L"wb");
+    if (!f) return;
+    for (auto& l : lines) fprintf(f, "%s\r\n", l.c_str());
+    fclose(f);
+}
 
 static bool loadConfig(Options& o) {
     FILE* f = _wfopen(configPath().c_str(), L"rb");
@@ -1711,6 +1916,7 @@ int main() {
         return 1;
     }
     g_opt = o;
+    g_logToConsole = !o.quiet;
     g_quitEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_restartEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_kickEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
