@@ -1,0 +1,8 @@
+# Built programs (attached to GitHub releases instead)
+*.exe
+*.o
+
+# Per-machine settings and log
+audiopass.ini
+audiopass.log
+audiopass.log.old
